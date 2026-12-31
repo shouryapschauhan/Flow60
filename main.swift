@@ -19,6 +19,10 @@ struct Job: Identifiable {
 final class QueueModel: ObservableObject {
     @Published var jobs = [Job]()
     @Published var hover = false
+    // Start 1.2 with continuous motion even if the 1.1 default was saved.
+    @Published var mode = MotionMode(rawValue: UserDefaults.standard.string(forKey:"motionMode") ?? "") ?? .smooth {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey:"motionMode") }
+    }
     @Published var folder: URL? = UserDefaults.standard.url(forKey:"folder") {
         didSet {
             if let f = folder { UserDefaults.standard.set(f,forKey:"folder") }
@@ -65,7 +69,7 @@ final class QueueModel: ObservableObject {
     }
     func advance() {
         guard active == nil, let i = jobs.firstIndex(where:{$0.state == .waiting}) else { return }
-        let engine = Engine(), job = jobs[i], dir = folder
+        let engine = Engine(mode:mode), job = jobs[i], dir = folder
         active = engine
         jobs[i].state = .running; jobs[i].details = "Reading video…"
         let token = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Converting video")
@@ -87,7 +91,10 @@ final class QueueModel: ObservableObject {
                     case .success(let file):
                         self.jobs[j].output = file
                         self.jobs[j].state = file == nil ? .skipped : .done
-                        self.jobs[j].details = file?.lastPathComponent ?? "Already 60 fps · Original kept"
+                        self.jobs[j].details = file.map { output in
+                            let note = engine.protectedFrames > 0 ? " · \(engine.protectedFrames) frames protected" : ""
+                            return output.lastPathComponent + note
+                        } ?? "Already 60 fps · Original kept"
                     case .failure(let err):
                         self.jobs[j].state = engine.cancelled ? .cancelled : .failed
                         self.jobs[j].details = engine.cancelled ? "Cancelled" : err.localizedDescription
@@ -146,6 +153,19 @@ struct MainView: View {
                     .contentShape(Rectangle())
             }.buttonStyle(.plain)
             if !model.notice.isEmpty { Text(model.notice).foregroundStyle(.orange).font(.callout) }
+            VStack(alignment:.leading,spacing:6) {
+                HStack {
+                    Label("Motion", systemImage:"waveform.path").foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("Motion",selection:$model.mode) {
+                        ForEach(MotionMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }.labelsHidden().pickerStyle(.segmented).frame(width:300).disabled(model.busy)
+                }
+                Text(model.mode.detail)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
             HStack(spacing:9) {
                 Image(systemName:"folder").foregroundStyle(.secondary)
                 Text("Save to").foregroundStyle(.secondary)
@@ -173,7 +193,7 @@ struct MainView: View {
                 }.frame(maxHeight:.infinity)
             }
         }.padding(.horizontal,26).padding(.top,16).padding(.bottom,22)
-        .frame(minWidth:555,maxWidth:.infinity,minHeight:510,maxHeight:.infinity)
+        .frame(minWidth:555,maxWidth:.infinity,minHeight:590,maxHeight:.infinity)
         .background(bg).preferredColorScheme(.dark)
         .onDrop(of:[UTType.fileURL],isTargeted:$model.hover) { items in
             for item in items {
@@ -205,14 +225,14 @@ final class AppDelegate:NSObject, NSApplicationDelegate, NSWindowDelegate {
         fileMenu.addItem(withTitle:"Choose Videos…",action:#selector(pick),keyEquivalent:"o").target = self
         fileMenu.addItem(withTitle:"Close",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
         file.submenu = fileMenu; NSApp.mainMenu = menu
-        window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:590),styleMask:[.titled,.resizable,.closable,.miniaturizable],backing:.buffered,defer:false)
+        window = NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:650),styleMask:[.titled,.resizable,.closable,.miniaturizable],backing:.buffered,defer:false)
         window.title = "Flow60"; window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(bg)
         window.appearance = NSAppearance(named:.darkAqua)
         window.contentView = NSHostingView(rootView:MainView(model:model))
-        window.setContentSize(NSSize(width:640,height:590))
-        window.contentMinSize = NSSize(width:555,height:510)
+        window.setContentSize(NSSize(width:640,height:650))
+        window.contentMinSize = NSSize(width:555,height:590)
         window.delegate = self; window.isReleasedWhenClosed = false
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
     }
@@ -243,7 +263,10 @@ final class AppDelegate:NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 if CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--convert" {
-    let engine = Engine()
+    let options = CommandLine.arguments.dropFirst(3)
+    let mode: MotionMode = options.contains("--standard") ? .standard :
+                          (options.contains("--adaptive") ? .adaptive : .smooth)
+    let engine = Engine(mode: mode)
     do {
         let file = try engine.convert(URL(fileURLWithPath:CommandLine.arguments[2]),folder:nil) { percent,label in print(label,Int(percent*100)) }
         print(file?.path ?? "Already 60 fps")

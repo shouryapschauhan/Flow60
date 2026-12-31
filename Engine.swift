@@ -34,7 +34,30 @@ struct Clip {
     }
 }
 
+enum MotionMode: String, CaseIterable {
+    case smooth = "Smooth"
+    case standard = "Standard"
+    case adaptive = "Adaptive"
+
+    var detail: String {
+        switch self {
+        case .smooth: return "Tracks movement in both directions for smoother gestures."
+        case .standard: return "Uses the original Flow60 interpolation for the full clip."
+        case .adaptive: return "Repeats source frames during fast movement. Motion may stutter."
+        }
+    }
+
+    var interpolation: String {
+        let search = self == .smooth ? "me_mode=bidir:me=epzs:mb_size=16:search_param=48"
+                                     : "me_mode=bilat:me=epzs:mb_size=16:search_param=16"
+        return "minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:\(search):vsbmc=1:scd=fdiff:scd_threshold=8"
+    }
+}
+
 final class Engine {
+    let mode: MotionMode
+    private(set) var protectedFrames = 0
+    init(mode: MotionMode = .smooth) { self.mode = mode }
     private let lock = NSLock()
     private var stopped = false
     private var task: Process?
@@ -43,6 +66,17 @@ final class Engine {
         lock.lock(); defer { lock.unlock() }
         stopped = true
         if let p = task, p.isRunning { p.terminate() }
+    }
+    func startTask(_ p: Process) throws {
+        lock.lock()
+        if stopped { lock.unlock(); throw CancellationError() }
+        do { try p.run(); task = p; lock.unlock() }
+        catch { lock.unlock(); throw ConversionError("Could not start the bundled converter. Restore the complete Flow60 app.") }
+    }
+    func finishTask(_ p: Process) throws {
+        p.waitUntilExit()
+        lock.lock(); task = nil; lock.unlock()
+        if cancelled { throw CancellationError() }
     }
     static var helper: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ffmpeg")
@@ -60,22 +94,48 @@ final class Engine {
         guard fm.isWritableFile(atPath:parent.path) else { throw ConversionError("Choose a writable output folder, then retry.") }
         let frames = max(1,Int((info.duration*60).rounded()))
         let motion = info.rate < 59.9 && min(info.width,info.height) >= 32 && info.duration*info.rate >= 3
-        var chain = ["setpts=PTS-STARTPTS","tpad=stop_mode=clone:stop=8"]
-        if motion {
-            chain.append("minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bilat:me=epzs:mb_size=16:search_param=16:vsbmc=1:scd=fdiff:scd_threshold=8")
-        } else { chain.append("fps=60") }
-        chain += ["tpad=stop_mode=clone:stop=12","trim=end_frame=\(frames)","settb=1/60","setpts=N","pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+        let analyze = mode == .adaptive && motion
+        var plan = MotionPlan()
+        if analyze {
+            progress(0, "Checking motion…")
+            plan = try self.analyze(source, info:info, frames: frames) {
+                progress(0.12 * $0, "Checking motion…")
+            }
+        }
+        protectedFrames = plan.count
+        let phase = analyze ? 0.12 : 0.0
+        let status = analyze ? "Adaptive · \(plan.count) of \(frames) frames protected" : info.label
+        progress(phase,status)
+        let start = "setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=8"
+        let interpolate = mode.interpolation
+        // Place each change halfway between source timestamps on the constant-rate grid.
+        let hold = "settb=AVTB,setpts=PTS-round(0.5/\(info.rate)/TB),fps=60:round=up:start_time=0"
+        let finish = "tpad=stop_mode=clone:stop=12,trim=end_frame=\(frames),settb=1/60,setpts=N,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        var graph: String
+        if plan.count > 0 && plan.count < frames {
+            // At opacity zero 'normal' selects B exactly. Disabled frames pass A through.
+            let windows = plan.ranges.map { "between(n,\($0.lowerBound),\($0.upperBound))" }.joined(separator:"+")
+            graph = "\(start),split[a][b];[a]\(interpolate)[smooth];[b]\(hold)[held];" +
+                "[smooth][held]blend=all_opacity=0:enable='\(windows)',\(finish)"
+        } else {
+            let method = plan.count == frames ? hold : (motion ? interpolate : "fps=60")
+            graph = "\(start),\(method),\(finish)"
+        }
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("Flow60-\(UUID().uuidString).txt")
+        defer { try? fm.removeItem(at: script) }
+        var filter = ["-vf",graph]
+        if graph.utf8.count > 48000 {
+            try graph.write(to:script,atomically:true,encoding:.utf8)
+            filter = ["-/vf",script.path]
+        }
         let p = Process(), pipe = Pipe()
         p.executableURL = Engine.helper
-        var args = ["-nostdin","-hide_banner","-loglevel","error","-nostats","-progress","pipe:1","-n","-protocol_whitelist","file,pipe","-i",source.path,"-map","0:v:0","-map","0:a:0?","-map_chapters","-1","-vf",chain.joined(separator:","),"-c:v","libx264","-preset","fast","-crf","17","-threads","4","-pix_fmt","yuv420p","-r","60","-fps_mode","cfr"]
+        var args = ["-nostdin","-hide_banner","-loglevel","error","-nostats","-progress","pipe:1","-n","-protocol_whitelist","file,pipe","-i",source.path,"-map","0:v:0","-map","0:a:0?","-map_chapters","-1"] + filter + ["-c:v","libx264","-preset","fast","-crf",mode == .smooth ? "15" : "17","-threads","4","-pix_fmt","yuv420p","-r","60","-fps_mode","cfr"]
         args += info.aac ? ["-c:a","copy"] : ["-c:a","aac","-b:a","192k"]
         args += ["-movflags","+faststart",temp.path]
         p.arguments = args
         p.standardOutput = pipe; p.standardError = pipe
-        lock.lock()
-        if stopped { lock.unlock(); throw CancellationError() }
-        do { try p.run(); task = p; lock.unlock() }
-        catch { lock.unlock(); throw ConversionError("Could not start the bundled converter. Restore the complete Flow60 app.") }
+        try startTask(p)
         var buffer = Data(), lastError = ""
         while true {
             let chunk = pipe.fileHandleForReading.availableData
@@ -85,15 +145,13 @@ final class Engine {
                 let line = String(decoding:buffer[..<i],as:UTF8.self)
                 buffer.removeSubrange(...i)
                 if line.hasPrefix("frame="), let n = Int(line.dropFirst(6).trimmingCharacters(in:.whitespaces)) {
-                    progress(min(0.99,Double(n)/Double(frames)),info.label)
+                    progress(min(0.99,phase+(1-phase)*Double(n)/Double(frames)),status)
                 } else if line.contains("Error") || line.contains("denied") || line.contains("space left") {
                     lastError = String(line.prefix(220))
                 }
             }
         }
-        p.waitUntilExit()
-        lock.lock(); task = nil; lock.unlock()
-        if cancelled { throw CancellationError() }
+        try finishTask(p)
         guard p.terminationStatus == 0 else {
             throw ConversionError(lastError.isEmpty ? "Conversion failed. Check free space and folder permissions." : lastError)
         }
